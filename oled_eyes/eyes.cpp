@@ -19,7 +19,10 @@
 #include <Wire.h>
 
 static const int BUS0_SDA = 21, BUS0_SCL = 22;
-static const int BUS1_PINS[] = {18, 19, 23, 32, 33, 25, 26, 4, 5, 13, 14, 16, 17, 27};
+// Motor PWM pins: held LOW from boot so the motor drivers never see a floating input
+// (floating inputs make the motors twitch and the noise breaks I2C). Never scanned.
+static const int MOTOR_PWM_PINS[] = {17, 4, 33, 2};
+static const int BUS1_PINS[] = {18, 19, 23, 32, 25, 26, 5, 13, 14, 16, 27};
 static const uint32_t I2C_HZ = 800000;
 static const int W = 128, H = 64;
 
@@ -51,10 +54,26 @@ static int noleds = 0;
 // ---- I2C on one controller, moved between pin pairs ----
 static int curSda = -1, curScl = -1;
 static uint32_t curHz = 0;
+// Standard I2C bus recovery: 9 clocks with SDA released, then a STOP. Frees any device left
+// mid-byte (holding SDA low). Needed because screen 1 and the IMU share GPIO21/22 with
+// SDA/SCL the other way round, so traffic for one looks like a garbled message to the other.
+static void busRecover(int sda, int scl) {
+  pinMode(sda, INPUT_PULLUP);
+  pinMode(scl, OUTPUT_OPEN_DRAIN);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(scl, LOW); delayMicroseconds(5);
+    digitalWrite(scl, HIGH); delayMicroseconds(5);
+  }
+  pinMode(sda, OUTPUT_OPEN_DRAIN);   // STOP: SDA low -> high while SCL is high
+  digitalWrite(sda, LOW); delayMicroseconds(5);
+  digitalWrite(sda, HIGH); delayMicroseconds(5);
+  pinMode(sda, INPUT); pinMode(scl, INPUT);
+}
 static void usePins(int sda, int scl, uint32_t hz) {
   if (sda == curSda && scl == curScl && hz == curHz) return;
   Wire.end();
   if (curSda >= 0) { pinMode(curSda, INPUT); pinMode(curScl, INPUT); }   // detach old pins
+  if (sda != curSda || scl != curScl) busRecover(sda, scl);
   Wire.begin(sda, scl, hz);
   Wire.setTimeOut(20);
   curSda = sda; curScl = scl; curHz = hz;
@@ -489,11 +508,12 @@ static void handleSerial() {
 }
 
 void setup() {
+  for (int p : MOTOR_PWM_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
   Serial.begin(115200);
   randomSeed(esp_random());
   Serial.println();
+  imuInit();   // before any screen traffic on the shared GPIO21/22 wires
   detect();
-  imuInit();
   nextBlink = millis() + 1500;
 }
 
