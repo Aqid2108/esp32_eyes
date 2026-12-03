@@ -413,9 +413,20 @@ static void imuPoll(uint32_t now) {
   }
   liftN = fabsf(up) > LIFT_G ? liftN + 1 : 0;
   if (liftN >= 4) imuEvent(DIZZY, 3, 3000, now, "lifted");
-  if (fwd > ACC_G) imuEvent(EAGER, 1, 1300, now, "speeding up forward");
-  else if (fwd < -ACC_G) imuEvent(WORRIED, 1, 1300, now, "speeding up backward");
-  if (fabsf(side) > ACC_G) { imuGazeX = side > 0 ? 1.0f : -1.0f; imuGazeUntil = now + 900; }
+  // A sideways push leaks into the forward reading (the IMU sits ~13 deg off level and the robot
+  // rocks back afterwards), so for 0.5 s after one only a clearly forward-dominant, strong
+  // reading counts as speeding up forward/backward.
+  static uint32_t lastSide = 0;
+  if (fabsf(side) > ACC_G * 0.7f) lastSide = now;
+  bool sideBusy = now - lastSide < 500;
+  bool fwdCounts = !sideBusy || (fabsf(fwd) > 2 * ACC_G && fabsf(fwd) > 1.5f * fabsf(side));
+  if (fwdCounts && fwd > ACC_G) imuEvent(EAGER, 1, 1300, now, "speeding up forward");
+  else if (fwdCounts && fwd < -ACC_G) imuEvent(WORRIED, 1, 1300, now, "speeding up backward");
+  if (fabsf(side) > ACC_G) {
+    float g = side > 0 ? 1.0f : -1.0f;
+    if (g != imuGazeX || now >= imuGazeUntil) Serial.printf("imu: pushed %s -> look %s\n", g > 0 ? "right" : "left", g > 0 ? "right" : "left");
+    imuGazeX = g; imuGazeUntil = now + 900;
+  }
 }
 
 static void update(uint32_t now) {
