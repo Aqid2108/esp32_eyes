@@ -5,9 +5,16 @@
 //
 // Serial commands (115200):
 //   0-9  set both eyes:  0 neutral 1 happy 2 sad 3 angry 4 surprised 5 sleepy 6 suspicious 7 love
-//                        8 heart eyes (beating) 9 X eyes
+//                        8 heart eyes (beating) 9 X eyes     e eager   w worried   z dizzy (spiral)
 //   l<n> / r<n>  set only the left / right eye     a  toggle auto mode (on at boot)
 //   s  swap which screen is left    f  rotate 180    i  invert colours    d  re-detect screens
+//   m  print live IMU readings (to find which IMU axis is forward / sideways / up)
+//
+// IMU (MPU-6050): the eyes react to how the robot is accelerating:
+//   speeding up forward      -> eager (wide, bright eyes)      speeding up backward -> worried
+//   pushed / turning sideways-> both eyes look that way         sharp stop or bump   -> surprised
+//   shaken, hard jolt, lifted-> dizzy (spinning spirals)       otherwise            -> normal auto moods
+// The IMU is found at boot on whichever of the pin pairs in IMU_PAIRS answers.
 #include <Arduino.h>
 #include <Wire.h>
 
@@ -17,6 +24,21 @@ static const uint32_t I2C_HZ = 800000;
 static const int W = 128, H = 64;
 
 static bool flipped = true, inverted = false, swapped = false, autoMode = true;
+
+// ---- IMU settings ----
+// Pin pairs tried at boot. The IMU is currently wired with SDA/SCL reversed relative to screen 1
+// (SDA22/SCL21); if you swap its two wires it will be found on 21/22 instead, no code change.
+static const int IMU_PAIRS[][2] = {{22, 21}, {21, 22}, {18, 19}};
+// Which IMU axis points where on the robot: 0=X 1=Y 2=Z, sign flips the direction.
+// Run 'm' in the serial monitor and push the robot to see which axis responds; adjust here.
+static const int FWD_AXIS = 0,  FWD_SIGN = +1;     // forward = speeding up forward gives +
+static const int SIDE_AXIS = 1, SIDE_SIGN = +1;    // right   = pushed to the right gives +
+static const int UP_AXIS = 2;                      // vertical (gravity) axis
+// Trigger levels, in g (1 g = 9.8 m/s^2). Raise them if the eyes react too easily.
+static const float ACC_G = 0.15f;      // forward / backward / sideways acceleration
+static const float BUMP_G = 0.70f;     // sharp stop or bump (instantaneous)
+static const float LIFT_G = 0.35f;     // vertical acceleration held for ~0.1 s = lifted
+static const int   SHAKE_N = 3;        // this many bumps within 1.6 s = shaken -> dizzy
 
 struct Oled {
   int sda, scl;
@@ -147,12 +169,15 @@ static void heart(uint8_t *fb, float hx, float hy, float r, bool on, float clipR
 // top/bot: how far the lids close (0..1); slant: + inner corner of the top lid lower (angry),
 // - outer corner lower (sad); smile: bottom lid curves up in the middle (happy "^");
 // pupil/scale: size factors; lookY: gaze bias down (+) / up (-); shape: what is drawn.
-enum { SHAPE_EYE, SHAPE_HEART_PUPIL, SHAPE_BIG_HEART, SHAPE_X };
+enum { SHAPE_EYE, SHAPE_HEART_PUPIL, SHAPE_BIG_HEART, SHAPE_X, SHAPE_SPIRAL };
 struct Expr { float top, bot, slant, smile, pupil, scale, lookY; uint8_t shape; };
-enum { NEUTRAL, HAPPY, SAD, ANGRY, SURPRISED, SLEEPY, SUSPICIOUS, LOVE, HEARTS, X_EYES, NEXPR };
+enum { NEUTRAL, HAPPY, SAD, ANGRY, SURPRISED, SLEEPY, SUSPICIOUS, LOVE, HEARTS, X_EYES,
+       EAGER, WORRIED, DIZZY, NEXPR };
+static const int NAUTO = X_EYES + 1;   // auto mode only picks the original ten; the rest come from the IMU
 static const int NSPLIT = LOVE + 1;   // emotions auto mode may give each eye separately
 static const char *NAMES[NEXPR] = {"neutral", "happy", "sad", "angry", "surprised", "sleepy",
-                                   "suspicious", "love", "heart-eyes", "x-eyes"};
+                                   "suspicious", "love", "heart-eyes", "x-eyes",
+                                   "eager", "worried", "dizzy"};
 static const Expr EXPR[NEXPR] = {
   {0.00f, 0.00f,  0.00f, 0.00f, 1.00f, 1.00f,  0.0f, SHAPE_EYE},           // neutral
   {0.00f, 0.42f,  0.00f, 0.60f, 1.00f, 1.00f, -0.3f, SHAPE_EYE},           // happy
@@ -164,6 +189,9 @@ static const Expr EXPR[NEXPR] = {
   {0.00f, 0.00f,  0.00f, 0.00f, 1.25f, 1.00f,  0.0f, SHAPE_HEART_PUPIL},   // love
   {0.00f, 0.00f,  0.00f, 0.00f, 1.00f, 1.00f,  0.0f, SHAPE_BIG_HEART},     // heart eyes
   {0.00f, 0.00f,  0.00f, 0.00f, 1.00f, 1.00f,  0.0f, SHAPE_X},             // x eyes
+  {0.00f, 0.00f, -0.10f, 0.30f, 1.15f, 1.07f, -0.3f, SHAPE_EYE},           // eager: wide, bright, looking ahead
+  {0.20f, 0.04f, -0.75f, 0.00f, 0.78f, 1.00f,  0.4f, SHAPE_EYE},           // worried: brows up and in, small pupils
+  {0.00f, 0.00f,  0.00f, 0.00f, 1.00f, 1.00f,  0.0f, SHAPE_SPIRAL},        // dizzy: spinning spirals
 };
 // shape is what is drawn now; it only changes to the target's shape while the eye is shut.
 struct Eye { Expr cur; int target; float open; uint8_t shape; };
@@ -222,6 +250,18 @@ static void xEyes(uint8_t *fb, uint32_t now) {
         px(fb, x, y, true);
 }
 
+static void spiral(uint8_t *fb, int side, uint32_t now, float rx, float ry) {
+  const float cx = W / 2, cy = H / 2;
+  float spin = -side * now * 0.009f;          // the two eyes spin in opposite directions
+  for (int y = (int)(cy - ry); y <= (int)(cy + ry) + 1; y++)
+    for (int x = (int)(cx - rx); x <= (int)(cx + rx) + 1; x++) {
+      float u = (x - cx) / rx, v = (y - cy) / ry, r2 = u * u + v * v;
+      if (r2 > 1.0f) continue;
+      float r = sqrtf(r2);
+      if (r > 0.9f || sinf(atan2f(v, u) + spin + r * 9.0f) > 0.0f) px(fb, x, y, true);
+    }
+}
+
 // side: -1 left eye, +1 right eye
 static void drawEye(uint8_t *fb, const Eye &e, int side, uint32_t now) {
   memset(fb, 0, W * H / 8);
@@ -232,6 +272,8 @@ static void drawEye(uint8_t *fb, const Eye &e, int side, uint32_t now) {
     bigHeart(fb, now);
   } else if (e.shape == SHAPE_X) {
     xEyes(fb, now);
+  } else if (e.shape == SHAPE_SPIRAL) {
+    spiral(fb, side, now, rx, ry);
   } else {
     ellipse(fb, cx, cy, rx, ry, true);                            // white of the eye
     float r = pupilR * x.pupil;
@@ -256,18 +298,127 @@ static void drawEye(uint8_t *fb, const Eye &e, int side, uint32_t now) {
   }
 }
 
+// ---- IMU: reads the MPU-6050 and turns accelerations into eye reactions ----
+static int imuSda = -1, imuScl = -1;
+static uint8_t imuAddr = 0x68;
+static bool imuOk = false, imuDebug = false;
+static int imuMood = -1, imuPrio = 0, savedMood[2] = {NEUTRAL, NEUTRAL};
+static uint32_t imuUntil = 0, imuGazeUntil = 0;
+static float imuGazeX = 0;
+
+static bool imuWrite(uint8_t reg, uint8_t v) {
+  Wire.beginTransmission(imuAddr); Wire.write(reg); Wire.write(v);
+  return Wire.endTransmission() == 0;
+}
+static int lastTx = 0, lastRx = 0;   // last I2C result codes, shown if the IMU is not found
+static int imuReadReg(uint8_t reg) {
+  Wire.beginTransmission(imuAddr); Wire.write(reg);
+  lastTx = Wire.endTransmission(true);       // plain stop, then read (no repeated start)
+  if (lastTx != 0) return -1;
+  lastRx = Wire.requestFrom((int)imuAddr, 1);
+  if (lastRx != 1) return -1;
+  return Wire.read();
+}
+static bool imuReadAccel(float *g) {
+  usePins(imuSda, imuScl, 400000);
+  Wire.beginTransmission(imuAddr); Wire.write(0x3B);
+  if (Wire.endTransmission(true) != 0) return false;
+  if (Wire.requestFrom((int)imuAddr, 6) != 6) return false;
+  for (int k = 0; k < 3; k++) {
+    int hi = Wire.read(), lo = Wire.read();
+    g[k] = (int16_t)((hi << 8) | lo) / 8192.0f;      // +-4 g range
+  }
+  return true;
+}
+static void imuInit() {
+  for (const auto &pr : IMU_PAIRS) {
+    usePins(pr[0], pr[1], 100000);
+    for (uint8_t a : {0x68, 0x69}) {
+      imuAddr = a;
+      int who = imuReadReg(0x75);
+      if (who != 0x68 && who != 0x70 && who != 0x71 && who != 0x73) {
+        Serial.printf("imu: SDA%d/SCL%d addr 0x%02X: id=%d (write result %d, read result %d)\n",
+                      pr[0], pr[1], a, who, lastTx, lastRx);
+        continue;
+      }
+      imuSda = pr[0]; imuScl = pr[1];
+      bool ok = imuWrite(0x6B, 0x01);        // wake up, use the gyro PLL clock
+      delay(10);
+      ok = imuWrite(0x1C, 0x08) && ok;       // accelerometer +-4 g
+      ok = imuWrite(0x1A, 0x03) && ok;       // low-pass filter about 44 Hz
+      Serial.printf("imu: %s (id 0x%02X) at 0x%02X on SDA%d/SCL%d%s\n",
+                    who == 0x68 ? "MPU-6050" : "MPU-6500/9250", who, a, imuSda, imuScl,
+                    ok ? "" : "  WARNING: setup writes were not acknowledged");
+      imuOk = true;
+      return;
+    }
+  }
+  Serial.println("imu: not found, eyes will not react to movement");
+}
+static void imuEvent(int mood, int prio, uint32_t hold, uint32_t now, const char *why) {
+  if (imuMood >= 0 && now < imuUntil && prio < imuPrio) return;     // a stronger reaction is playing
+  if (imuMood < 0) { savedMood[0] = eyes[0].target; savedMood[1] = eyes[1].target; }
+  if (imuMood != mood) Serial.printf("imu: %s -> %s\n", why, NAMES[mood]);
+  imuUntil = (prio > imuPrio || imuMood < 0) ? now + hold : max(imuUntil, now + hold);
+  imuMood = mood; imuPrio = prio;
+}
+static void imuPoll(uint32_t now) {
+  if (!imuOk) return;
+  static bool have = false;
+  static float base[3], sm[3] = {0, 0, 0};
+  static uint32_t spk[SHAKE_N] = {0}, lastSpike = 0, lastPrint = 0;
+  static int liftN = 0;
+  float g[3], dyn[3];
+  if (!imuReadAccel(g)) return;
+  if (!have) { for (int k = 0; k < 3; k++) base[k] = g[k]; have = true; }
+  for (int k = 0; k < 3; k++) {
+    base[k] += (g[k] - base[k]) * 0.02f;     // slow average = gravity and tilt
+    dyn[k] = g[k] - base[k];                 // what is left is real acceleration
+    sm[k] += (dyn[k] - sm[k]) * 0.4f;
+  }
+  float fwd = sm[FWD_AXIS] * FWD_SIGN, side = sm[SIDE_AXIS] * SIDE_SIGN, up = sm[UP_AXIS];
+  float mag = sqrtf(dyn[0] * dyn[0] + dyn[1] * dyn[1] + dyn[2] * dyn[2]);
+  if (imuDebug && now - lastPrint > 200) {
+    lastPrint = now;
+    Serial.printf("imu: fwd %+5.2f  side %+5.2f  up %+5.2f  | raw x %+5.2f y %+5.2f z %+5.2f g | jolt %4.2f\n",
+                  fwd, side, up, g[0], g[1], g[2], mag);
+  }
+  if (mag > BUMP_G && now - lastSpike > 150) {           // a sharp spike
+    lastSpike = now;
+    for (int i = 0; i < SHAKE_N - 1; i++) spk[i] = spk[i + 1];
+    spk[SHAKE_N - 1] = now;
+    if (spk[0] && now - spk[0] < 1600) imuEvent(DIZZY, 3, 3000, now, "shaken");
+    else imuEvent(SURPRISED, 2, 1400, now, "sharp stop or bump");
+  }
+  liftN = fabsf(up) > LIFT_G ? liftN + 1 : 0;
+  if (liftN >= 4) imuEvent(DIZZY, 3, 3000, now, "lifted");
+  if (fwd > ACC_G) imuEvent(EAGER, 1, 1300, now, "speeding up forward");
+  else if (fwd < -ACC_G) imuEvent(WORRIED, 1, 1300, now, "speeding up backward");
+  if (fabsf(side) > ACC_G) { imuGazeX = side > 0 ? 1.0f : -1.0f; imuGazeUntil = now + 900; }
+}
+
 static void update(uint32_t now) {
-  if (autoMode && now >= nextMood) {
+  if (imuMood >= 0) {                        // an IMU reaction is on screen
+    if (now < imuUntil) setMood(-1, imuMood);
+    else {                                   // over: go back to whatever was showing
+      imuMood = -1; imuPrio = 0;
+      setMood(0, savedMood[0]); setMood(1, savedMood[1]);
+      nextMood = now + 1200;
+    }
+  }
+  if (autoMode && imuMood < 0 && now >= nextMood) {
     if (random(100) < 45) {                 // each eye its own emotion
       int l = random(NSPLIT), r = random(NSPLIT - 1);
       setMood(0, l); setMood(1, r >= l ? r + 1 : r);
     } else {
-      setMood(-1, random(NEXPR));
+      setMood(-1, random(NAUTO));
     }
     printMood();
     nextMood = now + random(3500, 6500);
   }
-  if (now >= nextGaze) {
+  if (now < imuGazeUntil) {                  // pushed sideways: look that way
+    tgx = imuGazeX; tgy = 0; nextGaze = now + 150;
+  } else if (now >= nextGaze) {
     static const float spots[][2] = {{0, 0}, {0, 0}, {-1, 0}, {1, 0}, {-0.8f, -0.7f},
                                      {0.8f, -0.7f}, {-0.7f, 0.7f}, {0.7f, 0.7f}, {0, -0.8f}, {0, 0.6f}};
     const float *s = spots[random(sizeof(spots) / sizeof(spots[0]))];
@@ -314,12 +465,14 @@ static void handleSerial() {
   static int pendingEye = -2;   // -2: none, 0 left, 1 right
   while (Serial.available()) {
     char c = Serial.read();
-    if (c >= '0' && c < '0' + NEXPR) {
-      setMood(pendingEye == -2 ? -1 : pendingEye, c - '0');
+    int m = (c >= '0' && c <= '9') ? c - '0' : c == 'e' ? EAGER : c == 'w' ? WORRIED : c == 'z' ? DIZZY : -1;
+    if (m >= 0) {
+      setMood(pendingEye == -2 ? -1 : pendingEye, m);
       autoMode = false; pendingEye = -2;
       printMood();
       continue;
     }
+    if (c == 'm') { imuDebug = !imuDebug; Serial.printf("imu: debug=%d\n", imuDebug); }
     pendingEye = -2;
     if (c == 'l') pendingEye = 0;
     if (c == 'r') pendingEye = 1;
@@ -340,6 +493,7 @@ void setup() {
   randomSeed(esp_random());
   Serial.println();
   detect();
+  imuInit();
   nextBlink = millis() + 1500;
 }
 
@@ -351,7 +505,8 @@ void loop() {
     int eye = (i == 0) != swapped ? 0 : 1;     // 0 left, 1 right
     drawEye(oleds[i].fb, eyes[eye], eye == 0 ? -1 : 1, millis());
     flush(oleds[i]);
+    imuPoll(millis());                         // sample the IMU between screens, about 40 times a second
   }
-  if (noleds == 0) delay(200);
+  if (noleds == 0) { imuPoll(millis()); delay(50); }
   if (++frames == 150) Serial.printf("eyes: %.1f fps\n", 150000.0f / (millis() - t0));
 }
