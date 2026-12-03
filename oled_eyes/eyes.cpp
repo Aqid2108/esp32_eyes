@@ -34,7 +34,9 @@ static bool flipped = true, inverted = false, swapped = false, autoMode = true;
 static const int IMU_PAIRS[][2] = {{22, 21}, {21, 22}, {18, 19}};
 // Which IMU axis points where on the robot: 0=X 1=Y 2=Z, sign flips the direction.
 // Run 'm' in the serial monitor and push the robot to see which axis responds; adjust here.
-static const int FWD_AXIS = 0,  FWD_SIGN = +1;     // forward = speeding up forward gives +
+// Measured 2026-12-04: at rest gravity is on +Z; nose-down tilt raised X (so +X points to the
+// back); right follows from the IMU's right-handed axes.
+static const int FWD_AXIS = 0,  FWD_SIGN = -1;     // forward = speeding up forward gives +
 static const int SIDE_AXIS = 1, SIDE_SIGN = +1;    // right   = pushed to the right gives +
 static const int UP_AXIS = 2;                      // vertical (gravity) axis
 // Trigger levels, in g (1 g = 9.8 m/s^2). Raise them if the eyes react too easily.
